@@ -31,7 +31,7 @@ local function track(c) conns[#conns + 1] = c return c end
 local FILE = "t1st_hub.json"
 local cfg = {
     roll = false, rebirth = true, equip = false, afk = true, spy = false, boost = false,
-    autoRedeem = true, listenChat = true, aggressive = false,
+    autoRedeem = true, listenChat = true, words = 3, host = "",
     alerts = true, abuseAuto = true,
     rollDelay = 0.2, rebirthDelay = 3, equipDelay = 10,
     abuseHour = 16, abuseMin = 0, extraKw = "",
@@ -247,7 +247,8 @@ if logoAsset then
 else
     mk("TextLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "t1st", Font = Enum.Font.GothamBlack, TextSize = 16, TextColor3 = C.acc, ZIndex = 51 }, launcher)
 end
-local function setOpen(v) main.Visible = v end
+local hubReady = false
+local function setOpen(v) if not hubReady then return end main.Visible = v end
 draggable(launcher, launcher, function() setOpen(not main.Visible) end)
 track(hideBtn.MouseButton1Click:Connect(function() setOpen(false) end))
 track(UIS.InputBegan:Connect(function(i, gp)
@@ -815,203 +816,410 @@ local feed
 local admLog
 local onAbuseText
 
--- code logic -----------------------------------------------------------------------
-local codeRef = {}
-local recent, lastCode = {}, ""
-local armedUntil = 0
+-- code logic (CR T1ST redeemer) ------------------------------------------------
+local lastCode, codeLbl, redeem, processText
+do
+lastCode = ""
+local function setCode(t, col)
+    if codeLbl then
+        codeLbl.Text = t
+        codeLbl.TextColor3 = col or C.dim
+    end
+end
 
-local TRIG = {
-    leads = { "use", "using", "redeem", "type", "enter", "claim", "with", "grab", "got", "here is", "heres", "here's", "there is", "theres", "there's" },
-    articles = { "", "the%s+", "a%s+", "an%s+", "this%s+", "your%s+", "new%s+" },
-    patterns = {
-        "code%s+is", "codes?%s+are", "code%s+for", "code%s+to%s+use", "code%s*[:%-]", "new%s+code",
-        "free%s+code", "secret%s+code", "working%s+code", "another%s+code",
-    },
-    names = { "domer", "sammy" },
+local Triggers = {
+    { "code trainer started", false },
+    { "code started",         false },
+    { "the code is",          true  },
+    { "code is",              true  },
 }
-for _, lead in ipairs(TRIG.leads) do
-    local esc = lead:gsub("%s+", "%%s+")
-    for _, art in ipairs(TRIG.articles) do
-        TRIG.patterns[#TRIG.patterns + 1] = esc .. "%s+" .. art .. "code"
-    end
-end
-
-local function firstCodeTail(s)
-    for pos, word in s:gmatch("()([%w_]+)") do
-        if #word >= 4 and word:match("%a") and (word:match("%u") or word:match("%d")) then
-            return s:sub(pos)
-        end
-    end
-end
-
-local function extractAfterTrigger(raw)
-    local lower = raw:lower()
-    local bestEnd, bestFlag
-    local function scan(pat, plain, flag)
-        local i = 1
-        while true do
-            local ok, s, e = pcall(string.find, lower, pat, i, plain)
-            if not ok or not s then break end
-            if not bestEnd or e > bestEnd then bestEnd, bestFlag = e, flag end
-            i = e + 1
-        end
-    end
-    for _, pat in ipairs(TRIG.patterns) do scan(pat, false, false) end
-    if lower:find("code") then
-        for _, nm in ipairs(TRIG.names) do scan(nm, true, true) end
-    end
-    if not bestEnd then return nil end
-    local tail = raw:sub(bestEnd + 1)
-    local code = firstCodeTail(tail)
-    if bestFlag then return code end
-    return code or ""
-end
-
-local function pickCandidate(s)
-    local cand
-    for w in s:gmatch("[%w_]+") do
-        if #w >= 4 and w:match("%a") and (w:match("%u") or w:match("%d")) then cand = w end
-    end
-    if cand then return cand end
-    for w in s:gmatch("[%w_]+") do
-        if #w >= 4 then return w end
-    end
-end
-
-local function classifySingle(text)
-    if text:find("?", 1, true) then return false end
-    local words = {}
-    for w in text:gmatch("[%w']+") do words[#words + 1] = w end
-    if #words == 1 then return true end
-    if #words <= 3 then
-        local good = 0
-        for _, w in ipairs(words) do
-            if #w >= 3 and ((w == w:upper() and w:match("%a")) or w:match("%d")) then good = good + 1 end
-        end
-        return good == #words
-    end
-    return false
-end
-
-local SYSTEM = {
-    "has activated", "has been activated", "activated", "event has started", "event started", "trade has been completed",
-    "base is full", "your base", "you locked", "locked your base", "free spin", "someone is stealing", "broke into your base",
-    "brainrot express", "request failed", "sold out", "already redeemed", "invalid code", "code redeemed", "robux shop", "coins shop",
+local NotAnAnnouncement = {
+    invalid = true, expired = true, ["not"] = true, already = true, incorrect = true,
+    wrong = true, valid = true, redeemed = true, used = true, missing = true, accepted = true,
 }
-local function isSystem(text)
-    local l = text:lower()
-    for _, p in ipairs(SYSTEM) do
-        if l:find(p, 1, true) then return true end
-    end
-    return false
+local SUCCESS = {
+    "successfully redeemed", "redeemed successfully", "code redeemed", "code has been redeemed",
+    "code accepted", "code activated", "you redeemed", "you have redeemed", "reward claimed", "success",
+}
+local FAIL = {
+    "invalid code", "code is invalid", "not a valid code", "expired", "already redeemed",
+    "already used", "already been used", "unknown code", "code not found", "does not exist",
+    "doesn't exist", "wrong code", "incorrect code",
+}
+local SUBMIT_WORDS = { "submit", "redeem", "claim", "confirm", "enter", "apply", "send", "ok", "use" }
+
+local rdState, rdStateAt, rdPending, rdRecent = nil, 0, nil, nil
+local rdSubmitting, rdLastBox = false, nil
+local rdSeen = {}
+local session = { active = false, tokens = {}, last = 0, key = nil, target = nil, loose = false }
+local recentText, recentAt = nil, 0
+
+local function targetCount() return session.target or cfg.words end
+local function targetText()
+    local t = targetCount()
+    return t == 0 and "Auto" or tostring(t)
 end
 
-local function findCodeBox()
-    if codeRef.box and codeRef.box.Parent then return codeRef.box end
-    local pg = playerGui()
-    if not pg then return end
-    local best
-    for _, o in ipairs(pg:GetDescendants()) do
-        if o:IsA("TextBox") and not isMine(o) then
-            if norm(o.PlaceholderText):find("code", 1, true) then best = o break end
-            if norm(o.Name):find("code", 1, true) then best = best or o end
-        end
-    end
-    codeRef.box = best
-    return best
+local function resetSession()
+    session.active = false
+    session.tokens = {}
+    session.key = nil
+    session.target = nil
+    session.loose = false
+    if not rdState then setCode("code: waiting", C.dim) end
 end
 
-local function findConfirm(box)
-    if codeRef.confirm and codeRef.confirm.Parent then return codeRef.confirm end
-    local cur = box.Parent
-    for _ = 1, 6 do
-        if not cur or cur == playerGui() then break end
-        for _, w in ipairs({ "Submit", "Confirm", "Redeem", "Enter" }) do
-            local l = findButtons(w, cur, true, true)
-            if l[1] then codeRef.confirm = l[1] return l[1] end
-        end
-        for _, d in ipairs(cur:GetDescendants()) do
-            if d:IsA("GuiButton") and not isMine(d) then
-                local n = d.Name:lower()
-                if n:find("confirm") or n:find("submit") or n:find("redeem") then codeRef.confirm = d return d end
-            end
-        end
+local function visibleChain(inst)
+    local cur = inst
+    while cur do
+        if cur:IsA("GuiObject") and not cur.Visible then return false end
+        if cur:IsA("ScreenGui") then return cur.Enabled end
         cur = cur.Parent
     end
+    return true
 end
 
-local function submitCode(code, agg)
-    local box = findCodeBox()
-    if not box then return false, "code box not found" end
-    local confirm = findConfirm(box)
-    pcall(function() box.Text = code end)
+local function isButton(i) return i:IsA("TextButton") or i:IsA("ImageButton") end
+
+local function btnText(b)
+    local t = ""
+    pcall(function() t = b.Text:lower() end)
+    return b.Name:lower() .. " " .. t
+end
+
+local function allBoxes()
+    local out = {}
+    local pg = playerGui()
+    if not pg then return out end
+    for _, g in ipairs(pg:GetChildren()) do
+        if g:IsA("ScreenGui") and g.Enabled and g ~= gui then
+            for _, d in ipairs(g:GetDescendants()) do
+                if d:IsA("TextBox") then out[#out + 1] = d end
+            end
+        end
+    end
+    return out
+end
+
+local function rdClick(b)
+    if not b then return end
+    pcall(function() b.MouseButton1Click:Fire() end)
+    pcall(function() b.Activated:Fire() end)
+    if firesignal then
+        pcall(firesignal, b.MouseButton1Click)
+        pcall(firesignal, b.Activated)
+    end
     if getconnections then
-        local fired = false
-        if confirm then
-            fired = fireConns(confirm, "MouseButton1Click", agg) or fireConns(confirm, "Activated", agg)
+        for _, sig in ipairs({ b.MouseButton1Click, b.Activated }) do
+            local ok, cs = pcall(getconnections, sig)
+            if ok and type(cs) == "table" then
+                for _, c in ipairs(cs) do pcall(function() c:Fire() end) end
+            end
         end
-        if not fired then fired = fireConns(box, "FocusLost", agg, true) end
-        if fired then return true, "sent" end
     end
-    local opened = false
-    if not visible(box) then
-        local l = findButtons("Codes", nil, false, true)
-        if l[1] then click(l[1]) opened = true task.wait(0.6) end
-    end
-    local ok = false
-    if confirm then ok = click(confirm) end
-    if opened then task.wait(0.3) closeNear(box) end
-    return ok, ok and "sent" or "no submit control"
 end
 
-local function redeem(code, how)
-    code = trim(code)
-    if code == "" then return false end
-    local now = os.clock()
-    if how == "auto" and recent[code] and now - recent[code] < 45 then return false end
-    recent[code] = now
-    lastCode = code
-    status("redeeming " .. code, "warn")
-    if feed then feed.add("REDEEM  " .. code .. "  (" .. (how or "manual") .. ")", C.acc) end
-    task.spawn(function()
-        local okAny, msg = false, ""
-        for i = 1, 3 do
-            local ok, m = submitCode(code, i > 1)
-            okAny = okAny or ok
-            msg = m or msg
-            task.wait(0.35)
+local function findSubmit(box, scope)
+    local p = scope or box.Parent
+    for _ = 1, 8 do
+        if not p or p == gui then break end
+        for _, d in ipairs(p:GetDescendants()) do
+            if d ~= box and isButton(d) and not isMine(d) and visibleChain(d) then
+                local t = btnText(d)
+                for _, w in ipairs(SUBMIT_WORDS) do
+                    if t:find(w, 1, true) then return d end
+                end
+            end
         end
-        if okAny then
+        p = p.Parent
+    end
+    return nil
+end
+
+local function findBox()
+    local pg = playerGui()
+    if not pg then return nil end
+    local codes = pg:FindFirstChild("Codes")
+    if codes and codes ~= gui then
+        if codes:IsA("ScreenGui") then codes.Enabled = true end
+        for _, d in ipairs(codes:GetDescendants()) do
+            if d:IsA("TextBox") then
+                local cur = d
+                while cur and cur ~= codes do
+                    if cur:IsA("GuiObject") then cur.Visible = true end
+                    cur = cur.Parent
+                end
+                return d, codes
+            end
+        end
+    end
+
+    for _, g in ipairs(pg:GetChildren()) do
+        if g:IsA("ScreenGui") and g.Enabled and g ~= gui then
+            for _, d in ipairs(g:GetDescendants()) do
+                if isButton(d) and visibleChain(d) then
+                    local t = btnText(d) .. " " .. (d.Parent and d.Parent.Name:lower() or "")
+                    if t:find("code", 1, true) or t:find("redeem", 1, true) then
+                        rdClick(d)
+                        task.wait(0.05)
+                    end
+                end
+            end
+        end
+    end
+
+    local deadline = os.clock() + 2
+    while os.clock() < deadline do
+        local boxes = allBoxes()
+        for _, b in ipairs(boxes) do
+            if visibleChain(b) then
+                local n = (b.Name .. " " .. (b.Parent and b.Parent.Name or "")):lower()
+                if n:find("code", 1, true) or n:find("redeem", 1, true) or n:find("input", 1, true) then
+                    return b
+                end
+            end
+        end
+        for _, b in ipairs(boxes) do
+            if visibleChain(b) then return b end
+        end
+        task.wait(0.1)
+    end
+    return nil
+end
+
+local function typeAndSubmit(code)
+    local box, scope = findBox()
+    if not box then return false, nil end
+    pcall(function() box.Text = code end)
+    task.wait(0.1)
+    local submit = findSubmit(box, scope)
+    if submit then
+        rdClick(submit)
+    elseif firesignal then
+        pcall(firesignal, box.FocusLost, true)
+    end
+    return true, box
+end
+
+local function clearBox(box)
+    if box and box.Parent then pcall(function() box.Text = "" end) end
+end
+
+local function submitCode(code, manual)
+    if code == "" or rdSubmitting then return false end
+    if not manual and rdSeen[code] then return false end
+    rdSeen[code] = true
+    task.delay(20, function() rdSeen[code] = nil end)
+
+    lastCode = code
+    rdSubmitting = true
+    rdState, rdStateAt, rdPending = "redeeming", os.clock(), code
+    rdRecent = { code = code, at = os.clock(), done = false }
+    setCode("code: redeeming " .. code, C.text)
+    status("redeeming " .. code, "warn")
+    if feed then feed.add("REDEEM  " .. code .. "  (" .. (manual and "manual" or "auto") .. ")", C.acc) end
+
+    local mark = rdStateAt
+    task.spawn(function()
+        local pok, ok, box = pcall(typeAndSubmit, code)
+        rdSubmitting = false
+        if pok and box then rdLastBox = box end
+        if pok and ok then
             status("sent " .. code, "ok")
         else
-            status("redeem failed: " .. tostring(msg), "bad")
-            if feed then feed.add("FAILED  " .. tostring(msg), C.bad) end
+            rdState = "failed"
+            setCode("code: no codebox found", C.bad)
+            status("code box not found", "bad")
+            if feed then feed.add("FAILED  code box not found", C.bad) end
+        end
+        task.delay(0.4, function() clearBox(rdLastBox) end)
+        task.wait(5)
+        if rdState and rdStateAt == mark and rdState ~= "success" then
+            rdState, rdPending = nil, nil
+            setCode("code: waiting", C.dim)
+        elseif rdState == "success" and rdStateAt == mark then
+            rdState = nil
         end
     end)
     return true
 end
 
-local function codeCheck(text, src)
-    if isSystem(text) then return end
-    local now = os.clock()
-    local code
-    if armedUntil > now then
-        armedUntil = 0
-        code = pickCandidate(text)
+function redeem(code, how)
+    code = trim(code)
+    if code == "" then return false end
+    if how == "manual" then
+        local t = os.clock()
+        while rdSubmitting and os.clock() - t < 6 do task.wait(0.1) end
+    end
+    return submitCode(code, how == "manual")
+end
+
+local function finishSession()
+    if #session.tokens == 0 then return end
+    local code = table.concat(session.tokens)
+    session.active = false
+    session.tokens = {}
+    submitCode(code, false)
+end
+
+local function addToken(tok, idx)
+    if idx and idx <= #session.tokens then
+        session.tokens[idx] = tok
     else
-        local tail = extractAfterTrigger(text)
-        if tail then
-            if tail == "" then
-                armedUntil = now + 10
-                status("code trigger heard, waiting", "warn")
-                return
-            end
-            code = tail:match("[%w_]+")
-        elseif cfg.aggressive and src == "notify" and classifySingle(text) then
-            code = pickCandidate(text)
+        session.tokens[#session.tokens + 1] = tok
+    end
+    session.last = os.clock()
+    setCode("code: " .. table.concat(session.tokens) .. "  (" .. #session.tokens .. "/" .. targetText() .. ")", C.text)
+    local t = targetCount()
+    if t > 0 and #session.tokens >= t then
+        finishSession()
+        return true
+    end
+    return false
+end
+
+local function feedWords(str)
+    for w in str:gmatch("[%w_]+") do
+        if addToken(w) then return end
+    end
+end
+
+local function plain(v)
+    local s = tostring(v or "")
+    s = s:gsub("<[^>]->", "")
+    s = s:gsub("\226\128\153", "'"):gsub("\226\128\152", "'")
+    s = s:gsub("%s+", " ")
+    s = s:gsub("^%s+", ""):gsub("%s+$", "")
+    return s
+end
+
+local function matchTrigger(lower)
+    local bs, be, bl
+    for _, t in ipairs(Triggers) do
+        local st, en = lower:find(t[1], 1, true)
+        if st and (not be or en > be or (en == be and st < bs)) then
+            bs, be, bl = st, en, t[2]
         end
     end
-    if code and #code >= 3 then redeem(code, "auto") end
+    return bs, be, bl
+end
+
+local function checkResponse(text)
+    if rdState ~= "redeeming" then return false end
+    local lower = text:lower()
+    for _, p in ipairs(SUCCESS) do
+        if lower:find(p, 1, true) then
+            rdState = "success"
+            if rdRecent then rdRecent.done = true end
+            setCode("code: success redeem!", C.ok)
+            status("code redeemed", "ok")
+            rdPending = nil
+            return true
+        end
+    end
+    for _, p in ipairs(FAIL) do
+        if lower:find(p, 1, true) then
+            rdState = "failed"
+            setCode("code: failed " .. (rdPending or ""), C.bad)
+            status("code failed", "bad")
+            if rdRecent then rdRecent.done = true end
+            rdPending = nil
+            return true
+        end
+    end
+    return false
+end
+
+local function trySpawnConfirm(text)
+    local lower = text:lower()
+    if not lower:find("spawned", 1, true) then return false end
+    if matchTrigger(lower) then return false end
+    local r = rdRecent
+    if not r or r.done or os.clock() - r.at > 45 then return false end
+    r.done = true
+    rdState = "success"
+    setCode("code: success redeem!", C.ok)
+    status("code redeemed", "ok")
+    rdPending = nil
+    return true
+end
+
+local function beginSession(key, loose)
+    if not cfg.autoRedeem then return false end
+    resetSession()
+    session.active = true
+    session.last = os.clock()
+    session.key = key
+    session.loose = loose and true or false
+    rdState, rdPending = nil, nil
+    setCode("code: capturing words", C.ok)
+    return true
+end
+
+function processText(raw, src, who)
+    local text = plain(raw)
+    if text == "" then return end
+    if checkResponse(text) or trySpawnConfirm(text) then return end
+
+    local lower = text:lower()
+    local key = src .. ":" .. tostring(who or "")
+
+    local cs, ce = lower:find("code complete%s+")
+    if cs then
+        local full = text:match("^[%w_]+", ce + 1)
+        if full then
+            submitCode(full, false)
+            return
+        end
+    end
+
+    local ws, we, wi, wn = lower:find("^word%s+(%d+)/(%d+)%s+")
+    if ws then
+        local tok = text:match("^[%w_]+", we + 1)
+        if tok then
+            local idx = tonumber(wi)
+            if not session.active and idx == 1 then beginSession(key, false) end
+            if session.active then
+                session.target = tonumber(wn) or session.target
+                addToken(tok, idx)
+            end
+        end
+        return
+    end
+
+    local s, e, loose = matchTrigger(lower)
+    if s and loose then
+        local nextWord = lower:sub(e + 1):match("^%s*(%a+)")
+        if nextWord and NotAnAnnouncement[nextWord] then s = nil end
+    end
+
+    if s then
+        if not beginSession(key, loose) then return end
+        local n = lower:match("next (%d+) word")
+        if n then session.target = tonumber(n) end
+        if loose then feedWords(text:sub(e + 1)) end
+    elseif session.active
+        and (src == "chat" or session.loose)
+        and (session.key == key or (cfg.host ~= "" and src == "chat")) then
+        feedWords(text)
+    else
+        recentText, recentAt = text, os.clock()
+    end
+end
+
+task.spawn(function()
+    while running do
+        if session.active then
+            local now = os.clock()
+            if targetCount() == 0 and #session.tokens > 0 and now - session.last > 3 then
+                finishSession()
+            elseif now - session.last > 20 then
+                resetSession()
+            end
+        end
+        task.wait(0.25)
+    end
+end)
 end
 
 -- admin abuse tracker --------------------------------------------------------------
@@ -1149,7 +1357,11 @@ end
 section(pCodes, "auto redeemer")
 toggle(pCodes, "Auto Redeem", "autoRedeem", nil, "grabs codes from announcements and submits them")
 toggle(pCodes, "Listen to chat", "listenChat", nil, "also reads chat for 'code is ...'")
-toggle(pCodes, "Aggressive", "aggressive", nil, "treat lone CODE-looking announcements as codes")
+codeLbl = note(pCodes, "code: waiting")
+section(pCodes, "capture")
+slider(pCodes, "Words per code (0 = auto)", "words", 0, 6, 1, "%.0f")
+local hostBox = input(pCodes, "host username (optional)", 34, false, cfg.host)
+track(hostBox.FocusLost:Connect(function() cfg.host = trim(hostBox.Text) saveCfg() end))
 section(pCodes, "manual")
 local codeBoxUI = input(pCodes, "type code(s), comma or space separated", 34, false)
 buttonRow(pCodes, {
@@ -1299,7 +1511,7 @@ end)
 
 -- announcement listeners ----------------------------------------------------------------
 local lastText, lastAt = nil, 0
-local function handleText(text, src, isSystemMsg)
+local function handleText(text, src, isSystemMsg, who)
     text = trim(stripTags(text))
     if text == "" then return end
     local now = os.clock()
@@ -1307,7 +1519,7 @@ local function handleText(text, src, isSystemMsg)
     lastText, lastAt = text, now
     if feed then feed.add(("[%s] %s"):format(src, text), src == "chat" and C.dim or C.text) end
     if src == "notify" or isSystemMsg then pcall(onAbuseText, text) end
-    if cfg.autoRedeem then pcall(codeCheck, text, src) end
+    if cfg.autoRedeem then pcall(processText, text, src, who) end
 end
 
 local POS = { Top = true, Bottom = true, Center = true, Middle = true, Left = true, Right = true, TopRight = true, TopLeft = true, BottomRight = true, BottomLeft = true }
@@ -1359,11 +1571,37 @@ do
         if TextChatService then
             track(TextChatService.MessageReceived:Connect(function(m)
                 if cfg.listenChat and m and m.Text then
-                    handleText(m.Text, "chat", m.TextSource == nil)
+                    local ts = m.TextSource
+                    if ts and ts.UserId == lp.UserId then return end
+                    if ts and cfg.host ~= "" then
+                        local p = Players:GetPlayerByUserId(ts.UserId)
+                        local h = cfg.host:lower()
+                        if not (p and (p.Name:lower() == h or p.DisplayName:lower() == h)) then return end
+                    end
+                    handleText(m.Text, "chat", ts == nil, ts and ts.UserId or 0)
                 end
             end))
         end
     end)
+end
+
+-- legacy chat fallback
+do
+    local function hookLegacy(p)
+        if p == lp then return end
+        pcall(function()
+            track(p.Chatted:Connect(function(m)
+                if not cfg.listenChat then return end
+                if cfg.host ~= "" then
+                    local h = cfg.host:lower()
+                    if not (p.Name:lower() == h or p.DisplayName:lower() == h) then return end
+                end
+                handleText(m, "chat", false, p.UserId)
+            end))
+        end)
+    end
+    for _, p in ipairs(Players:GetPlayers()) do hookLegacy(p) end
+    track(Players.PlayerAdded:Connect(hookLegacy))
 end
 
 -- spy ---------------------------------------------------------------------------------
@@ -1492,9 +1730,110 @@ env.T1STCleanup = function()
     running = false
     cfg.spy = false
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    pcall(function() if env.T1STBlur then env.T1STBlur:Destroy() env.T1STBlur = nil end end)
     pcall(function() gui:Destroy() end)
 end
 
-showTab("Main")
-toast("t1st hub", "loaded", C.acc)
-print("[t1st] loaded, parent:", gui.Parent and gui.Parent:GetFullName())
+-- loader ----------------------------------------------------------------------
+do
+local RunService = svc("RunService")
+local DISCORD = "https://discord.gg/stNSS2Zym"
+
+local SKELE_B64 = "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"
+local skeleAsset
+do
+    local asset = getcustomasset or getsynasset
+    if writefile and asset then
+        local ok, res = pcall(function()
+            writefile("t1st_skelebanna.png", b64decode(SKELE_B64))
+            return asset("t1st_skelebanna.png")
+        end)
+        if ok and res and res ~= "" then skeleAsset = res end
+    end
+end
+
+main.Visible = false
+launcher.Visible = false
+
+local blur
+pcall(function()
+    blur = Instance.new("BlurEffect")
+    blur.Size = 0
+    blur.Parent = Lighting
+    env.T1STBlur = blur
+    tween(blur, 0.4, { Size = 28 })
+end)
+
+local loader = mk("Frame", {
+    Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.black, BackgroundTransparency = 0.45,
+    BorderSizePixel = 0, ZIndex = 500, Active = true,
+}, gui)
+
+local spinner
+if skeleAsset or logoAsset then
+    spinner = mk("ImageButton", {
+        Size = UDim2.fromOffset(150, 155), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, -40),
+        BackgroundTransparency = 1, Image = skeleAsset or logoAsset, ScaleType = Enum.ScaleType.Fit,
+        ZIndex = 501, AutoButtonColor = false,
+    }, loader)
+else
+    spinner = mk("TextButton", {
+        Size = UDim2.fromOffset(110, 110), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, -40),
+        BackgroundTransparency = 1, Text = "t1st", Font = Enum.Font.GothamBlack, TextSize = 44,
+        TextColor3 = C.acc, ZIndex = 501, AutoButtonColor = false,
+    }, loader)
+end
+
+mk("TextLabel", {
+    Size = UDim2.fromOffset(300, 20), AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.5, 48),
+    BackgroundTransparency = 1, Text = "click to enter", Font = Enum.Font.GothamMedium,
+    TextSize = 13, TextColor3 = C.text, ZIndex = 501,
+}, loader)
+
+local discord = mk("TextButton", {
+    Size = UDim2.fromOffset(360, 26), AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.5, 76),
+    BackgroundTransparency = 1, RichText = true, Text = "<b>" .. DISCORD .. "</b>",
+    Font = Enum.Font.GothamBlack, TextSize = 17, TextColor3 = C.acc, ZIndex = 501, AutoButtonColor = false,
+}, loader)
+
+mk("TextLabel", {
+    Size = UDim2.fromOffset(300, 16), AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.5, 102),
+    BackgroundTransparency = 1, Text = "tap the link to copy", Font = Enum.Font.Gotham,
+    TextSize = 10, TextColor3 = C.dim, ZIndex = 501,
+}, loader)
+
+track(discord.MouseButton1Click:Connect(function()
+    if setclipboard then
+        pcall(setclipboard, DISCORD)
+        discord.Text = "<b>copied</b>"
+        task.delay(1.2, function()
+            if discord.Parent then discord.Text = "<b>" .. DISCORD .. "</b>" end
+        end)
+    end
+end))
+
+local spinConn
+spinConn = track(RunService.RenderStepped:Connect(function(dt)
+    spinner.Rotation = (spinner.Rotation + dt * 140) % 360
+end))
+
+local entered = false
+track(spinner.MouseButton1Click:Connect(function()
+    if entered then return end
+    entered = true
+    pcall(function() spinConn:Disconnect() end)
+    if blur then tween(blur, 0.3, { Size = 0 }) end
+    tween(loader, 0.25, { BackgroundTransparency = 1 })
+    task.wait(0.3)
+    loader:Destroy()
+    pcall(function() if blur then blur:Destroy() end end)
+    env.T1STBlur = nil
+    hubReady = true
+    main.Visible = true
+    launcher.Visible = true
+    showTab("Main")
+    toast("t1st hub", "loaded", C.acc)
+end))
+
+print("[t1st] loader ready, parent:", gui.Parent and gui.Parent:GetFullName())
+end
